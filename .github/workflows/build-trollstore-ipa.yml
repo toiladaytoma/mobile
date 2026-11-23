@@ -6,7 +6,7 @@ on:
       flutter_version:
         description: 'Flutter version (check pubspec.yaml of lichess mobile)'
         required: false
-        default: '3.47.7'
+        default: '3.50.0'
       lichess_ref:
         description: 'Lichess mobile branch/tag to build (e.g. main, v0.14.0)'
         required: false
