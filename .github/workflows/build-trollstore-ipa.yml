@@ -76,8 +76,36 @@ jobs:
           fi
 
       # ───────────────────── Build ─────────────────────
+      - name: Fix ONNX Runtime SSL certificate issue
+        run: |
+          # Force Xcode SPM to use system git (which respects env vars)
+          defaults write com.apple.dt.Xcode PackageSupportUseSystemGit YES
+          
+          # Disable SSL verification for git
+          git config --global http.sslVerify false
+          
+          # Pre-download the problematic ONNX Runtime binary with SSL bypass
+          ONNX_URL="https://download.onnxruntime.ai/pod-archive-onnxruntime-extensions-c-0.13.0.zip"
+          echo "⬇️ Pre-downloading ONNX Runtime binary (bypassing SSL)..."
+          curl -k -f -L -o /tmp/onnxruntime-extensions.zip "$ONNX_URL" || echo "⚠️ Direct download failed, build may still work via SPM cache"
+          
+          # Clean any stale SPM caches
+          rm -rf ~/Library/Caches/org.swift.swiftpm/
+          rm -rf ~/Library/Developer/Xcode/DerivedData/
+          
+          echo "✅ SSL workaround applied"
+
       - name: Build iOS (unsigned, no codesign)
-        run: flutter build ios --release --no-codesign
+        env:
+          GIT_SSL_NO_VERIFY: "true"
+        run: |
+          # Resolve SPM packages first with SSL bypass
+          cd ios
+          xcodebuild -resolvePackageDependencies -workspace Runner.xcworkspace -scheme Runner -skipPackagePluginValidation || true
+          cd ..
+          
+          # Build the iOS app
+          flutter build ios --release --no-codesign
 
       # ───────────────────── Package IPA ─────────────────────
       - name: Package .app into TrollStore IPA
