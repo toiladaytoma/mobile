@@ -1,0 +1,148 @@
+name: Build Lichess IPA for TrollStore
+
+on:
+  workflow_dispatch:
+    inputs:
+      flutter_version:
+        description: 'Flutter version (check pubspec.yaml of lichess mobile)'
+        required: false
+        default: '3.47.7'
+      lichess_ref:
+        description: 'Lichess mobile branch/tag to build (e.g. main, v0.14.0)'
+        required: false
+        default: 'main'
+
+jobs:
+  build-ipa:
+    name: 🏗️ Build unsigned IPA
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    steps:
+      # ───────────────────── Checkout ─────────────────────
+      - name: Checkout lichess mobile
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.lichess_ref }}
+
+      # ───────────────────── Setup tools ─────────────────────
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ github.event.inputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - name: Flutter doctor
+        run: flutter doctor -v
+
+      # ───────────────────── Dependencies ─────────────────────
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Run code generation (build_runner)
+        run: dart run build_runner build --delete-conflicting-outputs
+
+      # ───────────────────── Handle missing configs ─────────────────────
+      - name: Create dummy GoogleService-Info.plist (if missing)
+        run: |
+          PLIST_PATH="ios/Runner/GoogleService-Info.plist"
+          if [ ! -f "$PLIST_PATH" ]; then
+            echo "⚠️ GoogleService-Info.plist not found, creating a dummy..."
+            cat > "$PLIST_PATH" << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+            "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>API_KEY</key>
+            <string>dummy</string>
+            <key>GCM_SENDER_ID</key>
+            <string>000000000000</string>
+            <key>PLIST_VERSION</key>
+            <string>1</string>
+            <key>BUNDLE_ID</key>
+            <string>org.lichess.mobileV2</string>
+            <key>PROJECT_ID</key>
+            <string>dummy-project</string>
+            <key>GOOGLE_APP_ID</key>
+            <string>1:000000000000:ios:0000000000000000</string>
+          </dict>
+          </plist>
+          EOF
+            echo "✅ Dummy plist created."
+          else
+            echo "✅ GoogleService-Info.plist already exists."
+          fi
+
+      # ───────────────────── Build ─────────────────────
+      - name: Build iOS (unsigned, no codesign)
+        run: flutter build ios --release --no-codesign
+
+      # ───────────────────── Package IPA ─────────────────────
+      - name: Package .app into TrollStore IPA
+        run: |
+          set -e
+
+          APP_DIR="build/ios/iphoneos"
+          APP_NAME=$(ls "$APP_DIR" | grep '\.app$' | head -n 1)
+
+          if [ -z "$APP_NAME" ]; then
+            echo "❌ No .app bundle found in $APP_DIR"
+            ls -la "$APP_DIR"
+            exit 1
+          fi
+
+          echo "📦 Found app: $APP_NAME"
+
+          # Create Payload structure (IPA standard)
+          mkdir -p "$APP_DIR/Payload"
+          cp -R "$APP_DIR/$APP_NAME" "$APP_DIR/Payload/"
+
+          # Zip as .ipa
+          cd "$APP_DIR"
+          zip -r -9 "lichess-trollstore.ipa" Payload/
+          echo "✅ IPA created: $APP_DIR/lichess-trollstore.ipa"
+
+          # Print file size
+          ls -lh "lichess-trollstore.ipa"
+
+      # ───────────────────── Upload artifact ─────────────────────
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lichess-trollstore-ipa
+          path: build/ios/iphoneos/lichess-trollstore.ipa
+          retention-days: 90
+
+      # ───────────────────── (Optional) GitHub Release ─────────────────────
+      - name: Get Lichess version from pubspec
+        id: version
+        run: |
+          VERSION=$(grep '^version:' pubspec.yaml | sed 's/version: //')
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "📋 Lichess version: $VERSION"
+
+      - name: Create GitHub Release
+        uses: ncipollo/release-action@v1
+        with:
+          tag: "trollstore-${{ steps.version.outputs.version }}-build${{ github.run_number }}"
+          name: "Lichess TrollStore IPA - ${{ steps.version.outputs.version }}"
+          body: |
+            ## Lichess Mobile for TrollStore
+
+            **Version:** ${{ steps.version.outputs.version }}
+            **Branch:** ${{ github.event.inputs.lichess_ref }}
+            **Flutter:** ${{ github.event.inputs.flutter_version }}
+            **Built:** ${{ github.event.repository.updated_at }}
+
+            ### Cài đặt
+            1. Tải file `lichess-trollstore.ipa` bên dưới
+            2. Chuyển sang iPhone/iPad có TrollStore
+            3. Mở bằng TrollStore để cài đặt
+
+            > ⚠️ Push notification sẽ không hoạt động (dummy Firebase config)
+          artifacts: build/ios/iphoneos/lichess-trollstore.ipa
+          token: ${{ secrets.GITHUB_TOKEN }}
+          allowUpdates: true
+          makeLatest: true
