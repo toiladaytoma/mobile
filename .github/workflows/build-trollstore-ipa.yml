@@ -3,52 +3,46 @@ name: Build Lichess IPA for TrollStore
 on:
   workflow_dispatch:
     inputs:
-      flutter_version:
-        description: 'Flutter version (check pubspec.yaml of lichess mobile)'
-        required: false
-        default: '3.50.0'
       lichess_ref:
-        description: 'Lichess mobile branch/tag to build (e.g. main, v0.14.0)'
+        description: 'Lichess mobile branch/tag to build (e.g. main, v0.31.8)'
         required: false
         default: 'main'
 
+permissions:
+  contents: write
+
 jobs:
   build-ipa:
-    name: 🏗️ Build unsigned IPA
-    runs-on: macos-latest
-    timeout-minutes: 30
+    name: Build unsigned IPA
+    runs-on: macos-26
+    timeout-minutes: 45
 
     steps:
-      # ───────────────────── Checkout ─────────────────────
       - name: Checkout lichess mobile
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.inputs.lichess_ref }}
+          ref: ${{ inputs.lichess_ref }}
 
-      # ───────────────────── Setup tools ─────────────────────
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
+      - name: Setup Flutter (from pubspec.yaml)
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
-          flutter-version: ${{ github.event.inputs.flutter_version }}
-          channel: stable
+          flutter-version-file: pubspec.yaml
           cache: true
 
       - name: Flutter doctor
         run: flutter doctor -v
 
-      # ───────────────────── Dependencies ─────────────────────
       - name: Install dependencies
         run: flutter pub get
 
       - name: Run code generation (build_runner)
         run: dart run build_runner build --delete-conflicting-outputs
 
-      # ───────────────────── Handle missing configs ─────────────────────
-      - name: Create dummy GoogleService-Info.plist (if missing)
+      - name: Ensure GoogleService-Info.plist exists
         run: |
           PLIST_PATH="ios/Runner/GoogleService-Info.plist"
           if [ ! -f "$PLIST_PATH" ]; then
-            echo "⚠️ GoogleService-Info.plist not found, creating a dummy..."
+            echo "GoogleService-Info.plist not found, creating dummy..."
             cat > "$PLIST_PATH" << 'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
@@ -58,119 +52,82 @@ jobs:
             <key>API_KEY</key>
             <string>dummy</string>
             <key>GCM_SENDER_ID</key>
-            <string>000000000000</string>
+            <string>974101866555</string>
             <key>PLIST_VERSION</key>
             <string>1</string>
             <key>BUNDLE_ID</key>
             <string>org.lichess.mobileV2</string>
             <key>PROJECT_ID</key>
-            <string>dummy-project</string>
+            <string>lichessv2</string>
             <key>GOOGLE_APP_ID</key>
-            <string>1:000000000000:ios:0000000000000000</string>
+            <string>1:974101866555:ios:1974acbdbcbfbe0eb8541e</string>
           </dict>
           </plist>
           EOF
-            echo "✅ Dummy plist created."
           else
-            echo "✅ GoogleService-Info.plist already exists."
+            echo "GoogleService-Info.plist already exists."
           fi
 
-      # ───────────────────── Build ─────────────────────
-      - name: Fix ONNX Runtime SSL certificate issue
-        run: |
-          # Force Xcode SPM to use system git (which respects env vars)
-          defaults write com.apple.dt.Xcode PackageSupportUseSystemGit YES
-          
-          # Disable SSL verification for git
-          git config --global http.sslVerify false
-          
-          # Pre-download the problematic ONNX Runtime binary with SSL bypass
-          ONNX_URL="https://download.onnxruntime.ai/pod-archive-onnxruntime-extensions-c-0.13.0.zip"
-          echo "⬇️ Pre-downloading ONNX Runtime binary (bypassing SSL)..."
-          curl -k -f -L -o /tmp/onnxruntime-extensions.zip "$ONNX_URL" || echo "⚠️ Direct download failed, build may still work via SPM cache"
-          
-          # Clean any stale SPM caches
-          rm -rf ~/Library/Caches/org.swift.swiftpm/
-          rm -rf ~/Library/Developer/Xcode/DerivedData/
-          
-          echo "✅ SSL workaround applied"
-
       - name: Build iOS (unsigned, no codesign)
-        env:
-          GIT_SSL_NO_VERIFY: "true"
-        run: |
-          # Resolve SPM packages first with SSL bypass
-          cd ios
-          xcodebuild -resolvePackageDependencies -workspace Runner.xcworkspace -scheme Runner -skipPackagePluginValidation || true
-          cd ..
-          
-          # Build the iOS app
-          flutter build ios --release --no-codesign
+        run: flutter build ios --release --no-codesign
 
-      # ───────────────────── Package IPA ─────────────────────
       - name: Package .app into TrollStore IPA
         run: |
-          set -e
+          set -euo pipefail
 
           APP_DIR="build/ios/iphoneos"
-          APP_NAME=$(ls "$APP_DIR" | grep '\.app$' | head -n 1)
+          APP_PATH=$(find "$APP_DIR" -maxdepth 1 -name "*.app" | head -n 1)
 
-          if [ -z "$APP_NAME" ]; then
-            echo "❌ No .app bundle found in $APP_DIR"
+          if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
+            echo "No .app bundle found in $APP_DIR"
             ls -la "$APP_DIR"
             exit 1
           fi
 
-          echo "📦 Found app: $APP_NAME"
+          APP_NAME=$(basename "$APP_PATH")
+          echo "Found app bundle: $APP_NAME"
+          ls -la "$APP_PATH"
+          if [ -d "$APP_PATH/PlugIns" ]; then
+            echo "Embedded PlugIns:"
+            ls -la "$APP_PATH/PlugIns"
+          fi
 
-          # Create Payload structure (IPA standard)
-          mkdir -p "$APP_DIR/Payload"
-          cp -R "$APP_DIR/$APP_NAME" "$APP_DIR/Payload/"
+          STAGE_DIR="$RUNNER_TEMP/ipa_stage"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR/Payload"
 
-          # Zip as .ipa
-          cd "$APP_DIR"
-          zip -r -9 "lichess-trollstore.ipa" Payload/
-          echo "✅ IPA created: $APP_DIR/lichess-trollstore.ipa"
+          ditto "$APP_PATH" "$STAGE_DIR/Payload/$APP_NAME"
 
-          # Print file size
-          ls -lh "lichess-trollstore.ipa"
+          OUT_IPA="$(pwd)/$APP_DIR/lichess-trollstore.ipa"
+          rm -f "$OUT_IPA"
+          (cd "$STAGE_DIR" && zip -qry -9 "$OUT_IPA" Payload)
 
-      # ───────────────────── Upload artifact ─────────────────────
+          ls -lh "$OUT_IPA"
+
       - name: Upload IPA artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: lichess-trollstore-ipa
           path: build/ios/iphoneos/lichess-trollstore.ipa
+          if-no-files-found: error
           retention-days: 90
 
-      # ───────────────────── (Optional) GitHub Release ─────────────────────
       - name: Get Lichess version from pubspec
         id: version
         run: |
-          VERSION=$(grep '^version:' pubspec.yaml | sed 's/version: //')
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "📋 Lichess version: $VERSION"
+          VERSION=$(awk '/^version:/ {print $2; exit}' pubspec.yaml)
+          TAG_VER="${VERSION%%+*}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag_ver=$TAG_VER" >> "$GITHUB_OUTPUT"
+          echo "Lichess version: $VERSION (tag_ver: $TAG_VER)"
 
       - name: Create GitHub Release
-        uses: ncipollo/release-action@v1
-        with:
-          tag: "trollstore-${{ steps.version.outputs.version }}-build${{ github.run_number }}"
-          name: "Lichess TrollStore IPA - ${{ steps.version.outputs.version }}"
-          body: |
-            ## Lichess Mobile for TrollStore
-
-            **Version:** ${{ steps.version.outputs.version }}
-            **Branch:** ${{ github.event.inputs.lichess_ref }}
-            **Flutter:** ${{ github.event.inputs.flutter_version }}
-            **Built:** ${{ github.event.repository.updated_at }}
-
-            ### Cài đặt
-            1. Tải file `lichess-trollstore.ipa` bên dưới
-            2. Chuyển sang iPhone/iPad có TrollStore
-            3. Mở bằng TrollStore để cài đặt
-
-            > ⚠️ Push notification sẽ không hoạt động (dummy Firebase config)
-          artifacts: build/ios/iphoneos/lichess-trollstore.ipa
-          token: ${{ secrets.GITHUB_TOKEN }}
-          allowUpdates: true
-          makeLatest: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="trollstore-v${{ steps.version.outputs.tag_ver }}-build${{ github.run_number }}"
+          gh release create "$TAG" "build/ios/iphoneos/lichess-trollstore.ipa" \
+            --repo "${{ github.repository }}" \
+            --target "$(git rev-parse HEAD)" \
+            --title "Lichess TrollStore IPA v${{ steps.version.outputs.version }} (build #${{ github.run_number }})" \
+            --notes "Lichess Mobile (${{ steps.version.outputs.version }}) unsigned IPA for TrollStore. Built from ref `${{ inputs.lichess_ref }}`."
